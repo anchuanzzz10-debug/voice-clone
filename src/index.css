@@ -1,0 +1,79 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Malayalam", system-ui, -apple-system, sans-serif;
+  --font-malayalam: "Noto Sans Malayalam", "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #0B0E14;
+  --color-surface: #12161F;
+  --color-surface-elevated: #171C27;
+  --color-accent: #A3F026;
+  --color-accent-hover: #B2F542;
+  --color-ink: #F2F4F8;
+  --color-ink-muted: #9AA3B5;
+  --color-ink-subtle: #687387;
+}
+
+@layer base {
+  html {
+    background-color: #0B0E14;
+    color: #F2F4F8;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    min-height: 100vh;
+    background-color: #0B0E14;
+    background-image:
+      linear-gradient(to right, rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    outline-color: #A3F026;
+  }
+
+  /* Custom refined scrollbar */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0B0E14;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+}
+
+.studio-heading {
+  text-wrap: balance;
+}
+
+.font-ml {
+  font-family: var(--font-malayalam);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Swara Studio",
+  "description": "Recreate the reference video's Malayalam and English creator voice, analyze vocal cadence, and synthesize expressive speech takes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

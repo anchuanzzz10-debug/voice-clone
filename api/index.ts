@@ -1,0 +1,593 @@
+import 'dotenv/config';
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { GoogleGenAI } from '@google/genai';
+
+const DEFAULT_VIDEO_PATH = path.join(process.cwd(), 'private', 'reference.mp4');
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+
+const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Fenrir', 'Zephyr', 'Kore']);
+const CLONED_VOICE_ID = /^voice_[A-Za-z0-9_-]{1,200}$/;
+const ALLOWED_MODELS = new Set(['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']);
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+// TTS and transcription models require v1beta on @google/genai.
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+function hasGeminiKey(): boolean {
+  const key = process.env.GEMINI_API_KEY || '';
+  return key !== '' && key !== 'MY_GEMINI_API_KEY';
+}
+
+function formatGeminiError(error: unknown): { status: number; message: string } {
+  const errObj = error as { status?: number; code?: number; message?: string };
+  const rawMessage = errObj?.message || 'Unexpected error communicating with Gemini API.';
+  const status = Number(errObj?.status || errObj?.code) || 500;
+
+  if (/API_KEY_INVALID|API key not valid/i.test(rawMessage) || status === 401) {
+    return {
+      status: 401,
+      message: 'API key is invalid or missing. Check your key in your server environment variables.',
+    };
+  }
+  if (/PERMISSION_DENIED/i.test(rawMessage) || status === 403) {
+    return {
+      status: 403,
+      message: 'Permission denied for this model. Verify your API key in your server environment variables.',
+    };
+  }
+  if (/RESOURCE_EXHAUSTED|quota/i.test(rawMessage) || status === 429) {
+    return {
+      status: 429,
+      message: 'Rate limit or quota exceeded. Please wait a moment and try again.',
+    };
+  }
+  return {
+    status: status >= 400 && status < 600 ? status : 500,
+    message: rawMessage.slice(0, 320),
+  };
+}
+
+function getWavDurationSeconds(buffer: Buffer): number | null {
+  try {
+    if (buffer.length < 44) return null;
+    if (buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+    let offset = 12;
+    let byteRate = 0;
+    let dataSize = 0;
+    while (offset + 8 <= buffer.length) {
+      const chunkId = buffer.toString('ascii', offset, offset + 4);
+      const chunkSize = buffer.readUInt32LE(offset + 4);
+      if (chunkId === 'fmt ' && offset + 20 <= buffer.length) {
+        byteRate = buffer.readUInt32LE(offset + 16);
+      } else if (chunkId === 'data') {
+        dataSize = chunkSize;
+        break;
+      }
+      offset += 8 + chunkSize;
+    }
+    if (byteRate > 0 && dataSize > 0) {
+      return Number((dataSize / byteRate).toFixed(2));
+    }
+    // Fallback for standard 24kHz mono 16-bit PCM WAV
+    return Number(((buffer.length - 44) / 48000).toFixed(2));
+  } catch {
+    return null;
+  }
+}
+
+function extractAudioFromInteraction(interaction: unknown): { data: string; mimeType: string } | null {
+  const obj = interaction as {
+    output_audio?: { data?: string; mime_type?: string };
+    steps?: Array<{
+      type?: string;
+      content?: Array<{ type?: string; data?: string; mime_type?: string }>;
+    }>;
+  };
+  if (obj?.output_audio?.data) {
+    return {
+      data: obj.output_audio.data,
+      mimeType: obj.output_audio.mime_type || 'audio/wav',
+    };
+  }
+  if (Array.isArray(obj?.steps)) {
+    for (let i = obj.steps.length - 1; i >= 0; i--) {
+      const step = obj.steps[i];
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        const audioBlock = step.content.find((c) => c?.type === 'audio' && c?.data);
+        if (audioBlock?.data) {
+          return {
+            data: audioBlock.data,
+            mimeType: audioBlock.mime_type || 'audio/wav',
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const app = express();
+app.disable('x-powered-by');
+// Voice samples are parsed later, after the sign-in check. Everything else stays small.
+const parseSmallJson = express.json({ limit: '100kb' });
+app.use((req, res, next) => (req.path === '/api/voices' ? next() : parseSmallJson(req, res, next)));
+
+// ---------------------------------------------------------------------------
+// Password gate. Every /api route below requireAuth needs a signed cookie.
+// ---------------------------------------------------------------------------
+const COOKIE_NAME = 'swara_session';
+const SESSION_SECONDS = 30 * 24 * 60 * 60;
+const MIN_PASSWORD_LENGTH = 12;
+
+function sha256(value: string): Buffer {
+  return crypto.createHash('sha256').update(value).digest();
+}
+
+function signSession(expires: number, password: string): string {
+  return crypto.createHmac('sha256', password).update(`swara:${expires}`).digest('hex');
+}
+
+function isSignedIn(req: express.Request): boolean {
+  const password = process.env.APP_PASSWORD || '';
+  if (password.length < MIN_PASSWORD_LENGTH) return false;
+  const cookie = (req.headers.cookie || '')
+    .split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${COOKIE_NAME}=`));
+  const [expiresText = '', signature = ''] = (cookie?.slice(COOKIE_NAME.length + 1) || '').split('.');
+  const expires = Number(expiresText);
+  if (!Number.isFinite(expires) || expires < Date.now()) return false;
+  return crypto.timingSafeEqual(sha256(signature), sha256(signSession(expires, password)));
+}
+
+function setSessionCookie(res: express.Response, value: string, maxAge: number): void {
+  const secure = IS_PRODUCTION ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+}
+
+// In-memory counters. On Vercel each running instance has its own, so these
+// slow abuse down but are not a hard cap. Set the hard cap in Google AI Studio.
+const counters = new Map<string, { count: number; resetAt: number }>();
+function overLimit(key: string, max: number, windowMs: number): boolean {
+  const now = Date.now();
+  const entry = counters.get(key);
+  if (!entry || entry.resetAt < now) {
+    counters.set(key, { count: 1, resetAt: now + windowMs });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > max;
+}
+
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  next();
+});
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/api/session', (req, res) => {
+  res.json({
+    signedIn: isSignedIn(req),
+    configured: (process.env.APP_PASSWORD || '').length >= MIN_PASSWORD_LENGTH,
+  });
+});
+
+app.post('/api/login', (req, res) => {
+  const password = process.env.APP_PASSWORD || '';
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    res.status(503).json({ error: `Set APP_PASSWORD (at least ${MIN_PASSWORD_LENGTH} characters) on the server first.` });
+    return;
+  }
+  if (overLimit('login', 20, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+    return;
+  }
+  const attempt = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!crypto.timingSafeEqual(sha256(attempt), sha256(password))) {
+    res.status(401).json({ error: 'Wrong password.' });
+    return;
+  }
+  counters.delete('login');
+  const expires = Date.now() + SESSION_SECONDS * 1000;
+  setSessionCookie(res, `${expires}.${signSession(expires, password)}`, SESSION_SECONDS);
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (_req, res) => {
+  setSessionCookie(res, '', 0);
+  res.json({ ok: true });
+});
+
+app.use('/api', (req, res, next) => {
+  if (!isSignedIn(req)) {
+    res.status(401).json({ error: 'Please sign in again.' });
+    return;
+  }
+  next();
+});
+
+app.get('/api/reference-video', (_req, res) => {
+  res.sendFile(DEFAULT_VIDEO_PATH, { cacheControl: false });
+});
+
+app.use('/api', (req, res, next) => {
+  const max = Number(process.env.DAILY_LIMIT) || 100;
+  if (req.method === 'POST' && overLimit('daily', max, 24 * 60 * 60 * 1000)) {
+    res.status(429).json({ error: `Daily limit of ${max} requests reached.` });
+    return;
+  }
+  next();
+});
+
+app.get('/api/voices', async (_req, res) => {
+  if (!hasGeminiKey()) {
+    res.json({ voices: [] });
+    return;
+  }
+  try {
+    const list = await audioAi.voices.list({ type: ['replicated'] } as never);
+    const voices = (list.voices ?? []) as Array<{ id?: string; display_name?: string; type?: string }>;
+    res.json({
+      voices: voices
+        .filter((v) => v.type === 'replicated' && CLONED_VOICE_ID.test(v.id || ''))
+        .map((v) => ({ id: v.id, name: v.display_name || 'Cloned voice' })),
+    });
+  } catch (error) {
+    console.error('List voices error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+function isWavBase64(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 1000 && Buffer.from(value.slice(0, 16), 'base64').toString('latin1', 0, 4) === 'RIFF';
+}
+
+// Google checks that both clips are the same speaker, so consent is always required.
+app.post('/api/voices', express.json({ limit: '4.4mb' }), async (req, res) => {
+  if (!hasGeminiKey()) {
+    res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    return;
+  }
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 60) : '';
+  const { sourceAudio, consentAudio } = req.body ?? {};
+  if (!name) {
+    res.status(400).json({ error: 'Give the voice a name.' });
+    return;
+  }
+  if (!isWavBase64(sourceAudio) || !isWavBase64(consentAudio)) {
+    res.status(400).json({ error: 'Add both the voice sample and the consent recording.' });
+    return;
+  }
+  try {
+    const voice = await audioAi.voices.create({
+      store: true,
+      voice: {
+        model: 'gemini-3.8-flash-tts',
+        type: 'replicated',
+        display_name: name,
+        replicated: {
+          source_audio: { mime_type: 'audio/wav', data: sourceAudio },
+          consent_audio: { mime_type: 'audio/wav', data: consentAudio },
+        },
+      },
+    } as never);
+    if (!voice.id) {
+      res.status(502).json({ error: 'Google did not return a voice. Try again.' });
+      return;
+    }
+    res.json({ id: voice.id, name });
+  } catch (error) {
+    console.error('Create voice error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.delete('/api/voices/:id', async (req, res) => {
+  if (!CLONED_VOICE_ID.test(req.params.id)) {
+    res.status(400).json({ error: 'Unknown voice.' });
+    return;
+  }
+  try {
+    await audioAi.voices.delete(req.params.id);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Delete voice error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.post('/api/synthesize', async (req, res) => {
+  try {
+    if (!hasGeminiKey()) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const rawText = typeof body.text === 'string' ? body.text.trim() : '';
+    const requestedVoice = typeof body.voice === 'string' ? body.voice : 'Puck';
+    const requestedModel = typeof body.model === 'string' ? body.model : 'gemini-3.8-flash-tts';
+    const styleDirection = typeof body.styleDirection === 'string' ? body.styleDirection.trim() : '';
+    const paceLabel = typeof body.paceLabel === 'string' ? body.paceLabel : 'Conversational';
+    const energyLabel = typeof body.energyLabel === 'string' ? body.energyLabel : 'Engaged';
+    const language = typeof body.language === 'string' ? body.language.trim() : 'ml-IN';
+
+    if (!rawText) {
+      res.status(400).json({ error: 'Enter a script before generating audio.' });
+      return;
+    }
+    if (rawText.length > 4000) {
+      res.status(400).json({ error: 'Script must be 4,000 characters or fewer per take.' });
+      return;
+    }
+
+    const isCloned = CLONED_VOICE_ID.test(requestedVoice);
+    const voice = isCloned || ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Puck';
+    // Cloned voices are created for the main model, so always use it for them.
+    const model = !isCloned && ALLOWED_MODELS.has(requestedModel) ? requestedModel : 'gemini-3.8-flash-tts';
+
+    const paceNote =
+      paceLabel === 'Measured'
+        ? 'measured, deliberate pacing with clear micro-pauses'
+        : paceLabel === 'Upbeat'
+          ? 'upbeat, brisk social-reel pacing with tight transitions'
+          : 'natural conversational creator pacing';
+
+    const energyNote =
+      energyLabel === 'Calm'
+        ? 'calm, grounded vocal energy'
+        : energyLabel === 'High'
+          ? 'high-energy, enthusiastic emphasis on key takeaways'
+          : 'engaged, warm, confident vocal energy';
+
+    const combinedStyle = [
+      styleDirection ||
+        (isCloned && "Natural delivery in the speaker's own manner.") ||
+        'Young South Indian male creator speaking natural Kerala Malayalam seamlessly mixed with crisp Indian-English marketing and everyday terms. Warm, articulate medium-low baritone, engaging short-form explainer delivery.',
+      `Delivery pacing: ${paceNote}.`,
+      `Energy: ${energyNote}.`,
+      'Pronounce Malayalam script natively and switch cleanly to crisp English terms where written in Latin script.',
+    ].join(' ');
+
+    const interaction = await audioAi.interactions.create({
+      model,
+      input: [
+        {
+          type: 'text',
+          text: rawText,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: combinedStyle,
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          isCloned ? { voice } : { language: language || 'ml-IN', voice },
+        ],
+      },
+      store: false,
+    } as never);
+
+    const audio = extractAudioFromInteraction(interaction);
+    if (!audio?.data) {
+      res.status(502).json({ error: 'No audio was returned by the speech model. Try shortening the script or adjusting the voice.' });
+      return;
+    }
+
+    const wavBuffer = Buffer.from(audio.data, 'base64');
+    const durationSec = getWavDurationSeconds(wavBuffer);
+
+    // Streamed as binary: a long take is bigger than Vercel's 4.5 MB buffered limit.
+    res.setHeader('Content-Type', audio.mimeType || 'audio/wav');
+    res.setHeader('X-Take-Voice', voice);
+    res.setHeader('X-Take-Model', model);
+    res.setHeader('X-Take-Duration', String(durationSec ?? ''));
+    for (let offset = 0; offset < wavBuffer.length; offset += 256 * 1024) {
+      res.write(wavBuffer.subarray(offset, offset + 256 * 1024));
+    }
+    res.end();
+  } catch (error) {
+    console.error('Synthesize error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.post('/api/analyze-reference', async (_req, res) => {
+  try {
+    if (!hasGeminiKey()) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+
+    if (!fs.existsSync(DEFAULT_VIDEO_PATH)) {
+      res.status(404).json({ error: 'Default reference video was not found on disk.' });
+      return;
+    }
+
+    const videoBytes = fs.readFileSync(DEFAULT_VIDEO_PATH);
+    const mediaBase64 = videoBytes.toString('base64');
+    const mimeType = 'video/mp4';
+    const fileName = 'reference.mp4';
+    const mediaBlockType = 'video';
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: [
+        {
+          type: mediaBlockType,
+          mime_type: mimeType,
+          data: mediaBase64,
+        },
+        {
+          type: 'text',
+          text:
+            'Listen carefully to the speaker voice in this clip. Produce a precise Voice Design profile so a TTS model can closely recreate this exact speaking style, cadence, accent, and energy. Include an accurate transcript segmented with timestamps (mm:ss). Keep Malayalam speech in Malayalam script and keep English words/terms in Latin script exactly as spoken.',
+        },
+      ],
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            voiceTitle: { type: 'string' },
+            summary: { type: 'string' },
+            languageMix: { type: 'string' },
+            languageCode: { type: 'string' },
+            timbre: { type: 'string' },
+            pacing: { type: 'string' },
+            tone: { type: 'string' },
+            accent: { type: 'string' },
+            recommendedVoice: {
+              type: 'string',
+              enum: ['Puck', 'Charon', 'Fenrir', 'Zephyr', 'Kore'],
+            },
+            styleDirection: { type: 'string' },
+            deliveryNotes: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            transcript: { type: 'string' },
+            segments: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  startSec: { type: 'number' },
+                  timeLabel: { type: 'string' },
+                  label: { type: 'string' },
+                  text: { type: 'string' },
+                },
+                required: ['startSec', 'timeLabel', 'label', 'text'],
+              },
+            },
+          },
+          required: [
+            'voiceTitle',
+            'summary',
+            'languageMix',
+            'languageCode',
+            'timbre',
+            'pacing',
+            'tone',
+            'accent',
+            'recommendedVoice',
+            'styleDirection',
+            'deliveryNotes',
+            'transcript',
+            'segments',
+          ],
+        },
+      },
+      store: false,
+    } as never);
+
+    const jsonText = (interaction as { output_text?: string }).output_text?.trim();
+    if (!jsonText) {
+      res.status(502).json({ error: 'Gemini did not return a voice analysis profile.' });
+      return;
+    }
+
+    const profile = JSON.parse(jsonText);
+    res.json({
+      fileName,
+      profile,
+    });
+  } catch (error) {
+    console.error('Analyze reference error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.post('/api/adapt-script', async (req, res) => {
+  try {
+    if (!hasGeminiKey()) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const idea = typeof body.idea === 'string' ? body.idea.trim() : '';
+    const styleDirection = typeof body.styleDirection === 'string' ? body.styleDirection.trim() : '';
+
+    if (!idea) {
+      res.status(400).json({ error: 'Describe the idea or paste English text to adapt.' });
+      return;
+    }
+    if (idea.length > 1500) {
+      res.status(400).json({ error: 'Idea prompt must be 1,500 characters or fewer.' });
+      return;
+    }
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You write short-form spoken video scripts for a Malayalam creator who explains concepts using crisp Malayalam script naturally mixed with common English keywords (Manglish). Output only the spoken script text with natural punctuation and at most 2 subtle <breath> cues where pauses fit naturally. No stage directions, no headings, no quotation marks, no markdown.',
+      input: [
+        `Voice persona: ${styleDirection || 'Energetic Kerala Malayalam creator explaining ideas simply with crisp English keywords.'}`,
+        `Adapt the following idea into a natural 15-30 second spoken script in Malayalam script with English key terms:\n${idea}`,
+      ].join('\n\n'),
+      store: false,
+    });
+
+    const script = interaction.output_text?.trim();
+    if (!script) {
+      res.status(502).json({ error: 'Could not generate a script from that prompt.' });
+      return;
+    }
+
+    res.json({ script });
+  } catch (error) {
+    console.error('Adapt script error:', error);
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Not found.' });
+});
+
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const status = Number((err as { status?: number })?.status) || 500;
+  res.status(status).json({ error: status === 413 ? 'That text is too long.' : 'Request failed.' });
+});
+
+export default app;
