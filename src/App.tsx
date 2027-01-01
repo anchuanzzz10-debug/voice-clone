@@ -9,6 +9,7 @@ import { WaveformPlayer } from './components/WaveformPlayer';
 import {
   DEFAULT_REFERENCE_FILE_NAME,
   DEFAULT_REFERENCE_VIDEO_URL,
+  FEATURED_VOICE_COUNT,
   INITIAL_VOICE_PROFILE,
   SCRIPT_PRESETS,
   VOICE_OPTIONS,
@@ -47,6 +48,14 @@ export default function App() {
   const [paceLabel, setPaceLabel] = useState<PaceOption>('Upbeat');
   const [energyLabel, setEnergyLabel] = useState<EnergyOption>('Engaged');
   const [styleDirection, setStyleDirection] = useState<string>(INITIAL_VOICE_PROFILE.styleDirection);
+
+  // Stock voice list
+  const [showAllVoices, setShowAllVoices] = useState(false);
+  const [genderFilter, setGenderFilter] = useState<'All' | 'Male' | 'Female'>('All');
+  const isFemaleVoice = VOICE_OPTIONS.find((v) => v.id === voice)?.gender === 'Female';
+  const visibleVoices = showAllVoices
+    ? VOICE_OPTIONS.filter((v) => genderFilter === 'All' || v.gender === genderFilter)
+    : VOICE_OPTIONS.filter((v, i) => i < FEATURED_VOICE_COUNT || v.id === voice);
 
   // Cloned voices, stored in the Gemini project
   const [clonedVoices, setClonedVoices] = useState<ClonedVoice[]>([]);
@@ -245,8 +254,8 @@ export default function App() {
           text: trimmed,
           voice,
           model,
-          // The reel's style describes a different speaker, so don't push it onto a cloned voice.
-          styleDirection: isCloned && styleDirection === profile.styleDirection ? '' : styleDirection,
+          // The reel's style describes a male speaker, so don't push it onto a cloned or female voice.
+          styleDirection: (isCloned || isFemaleVoice) && styleDirection === profile.styleDirection ? '' : styleDirection,
           language: profile.languageCode || 'ml-IN',
           paceLabel,
           energyLabel,
@@ -560,8 +569,26 @@ export default function App() {
                     </span>
                   </div>
 
+                  {showAllVoices && (
+                    <div className="flex gap-1.5" role="group" aria-label="Filter voices">
+                      {(['All', 'Male', 'Female'] as const).map((g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          aria-pressed={genderFilter === g}
+                          onClick={() => setGenderFilter(g)}
+                          className={`h-8 rounded-lg px-3 text-xs font-medium cursor-pointer transition-colors ${
+                            genderFilter === g ? 'bg-[#1F2635] text-[#F2F4F8]' : 'text-[#9AA3B5] hover:text-[#F2F4F8]'
+                          }`}
+                        >
+                          {g}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                    {VOICE_OPTIONS.map((option) => {
+                    {visibleVoices.map((option) => {
                       const selected = voice === option.id;
                       return (
                         <button
@@ -576,12 +603,20 @@ export default function App() {
                         >
                           <span className="text-xs font-semibold">{option.label}</span>
                           <span className="mt-0.5 text-[11px] text-[#9AA3B5] leading-tight">
-                            {option.trait}
+                            {option.gender} · {option.trait}
                           </span>
                         </button>
                       );
                     })}
                   </div>
+                  <button
+                    type="button"
+                    aria-expanded={showAllVoices}
+                    onClick={() => setShowAllVoices((open) => !open)}
+                    className="h-9 w-full rounded-lg border border-white/[0.1] text-xs font-medium text-[#D4DAE6] hover:bg-white/[0.05] cursor-pointer transition-colors"
+                  >
+                    {showAllVoices ? 'Show fewer voices' : `Show all ${VOICE_OPTIONS.length} voices`}
+                  </button>
                 </div>
 
                 {/* Cloned voices */}

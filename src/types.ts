@@ -1,4 +1,34 @@
-export type VoiceName = 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr' | 'Kore';
+export type VoiceName =
+  | 'Puck'
+  | 'Charon'
+  | 'Fenrir'
+  | 'Zephyr'
+  | 'Kore'
+  | 'Achernar'
+  | 'Achird'
+  | 'Algenib'
+  | 'Algieba'
+  | 'Alnilam'
+  | 'Aoede'
+  | 'Autonoe'
+  | 'Callirrhoe'
+  | 'Despina'
+  | 'Enceladus'
+  | 'Erinome'
+  | 'Gacrux'
+  | 'Iapetus'
+  | 'Laomedeia'
+  | 'Leda'
+  | 'Orus'
+  | 'Pulcherrima'
+  | 'Rasalgethi'
+  | 'Sadachbia'
+  | 'Sadaltager'
+  | 'Schedar'
+  | 'Sulafat'
+  | 'Umbriel'
+  | 'Vindemiatrix'
+  | 'Zubenelgenubi';
 
 export type TtsModel = 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts';
 
@@ -58,8 +88,9 @@ export interface TakeRecord {
 export interface VoiceOptionInfo {
   id: VoiceName;
   label: string;
+  gender: 'Male' | 'Female';
   trait: string;
-  bestFor: string;
+  bestFor?: string;
 }
 
 export interface ClonedVoice {

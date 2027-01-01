@@ -8,7 +8,18 @@ import { GoogleGenAI } from '@google/genai';
 const DEFAULT_VIDEO_PATH = path.join(process.cwd(), 'private', 'reference.mp4');
 const IS_PRODUCTION = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
 
-const ALLOWED_VOICES = new Set(['Puck', 'Charon', 'Fenrir', 'Zephyr', 'Kore']);
+const ALLOWED_VOICES = new Set([
+  'Puck', 'Charon', 'Fenrir', 'Zephyr', 'Kore', 'Achernar',
+  'Achird', 'Algenib', 'Algieba', 'Alnilam', 'Aoede', 'Autonoe',
+  'Callirrhoe', 'Despina', 'Enceladus', 'Erinome', 'Gacrux', 'Iapetus',
+  'Laomedeia', 'Leda', 'Orus', 'Pulcherrima', 'Rasalgethi', 'Sadachbia',
+  'Sadaltager', 'Schedar', 'Sulafat', 'Umbriel', 'Vindemiatrix', 'Zubenelgenubi',
+]);
+// These skip the default male-creator style, which would fight the voice.
+const FEMALE_VOICES = new Set([
+  'Achernar', 'Aoede', 'Autonoe', 'Callirrhoe', 'Despina', 'Erinome', 'Gacrux',
+  'Kore', 'Laomedeia', 'Leda', 'Pulcherrima', 'Sulafat', 'Vindemiatrix', 'Zephyr',
+]);
 const CLONED_VOICE_ID = /^voice_[A-Za-z0-9_-]{1,200}$/;
 const ALLOWED_MODELS = new Set(['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']);
 
@@ -370,6 +381,8 @@ app.post('/api/synthesize', async (req, res) => {
     const combinedStyle = [
       styleDirection ||
         (isCloned && "Natural delivery in the speaker's own manner.") ||
+        (FEMALE_VOICES.has(voice) &&
+          'Natural Kerala Malayalam seamlessly mixed with crisp Indian-English terms. Warm, articulate, engaging short-form explainer delivery.') ||
         'Young South Indian male creator speaking natural Kerala Malayalam seamlessly mixed with crisp Indian-English marketing and everyday terms. Warm, articulate medium-low baritone, engaging short-form explainer delivery.',
       `Delivery pacing: ${paceNote}.`,
       `Energy: ${energyNote}.`,
@@ -472,7 +485,7 @@ app.post('/api/analyze-reference', async (_req, res) => {
             accent: { type: 'string' },
             recommendedVoice: {
               type: 'string',
-              enum: ['Puck', 'Charon', 'Fenrir', 'Zephyr', 'Kore'],
+              enum: [...ALLOWED_VOICES],
             },
             styleDirection: { type: 'string' },
             deliveryNotes: {
