@@ -144,7 +144,7 @@ export function TakesView({
                       onClick={() =>
                         downloadAudioBase64(
                           take.audioBase64!,
-                          `swara-${take.voice.startsWith('voice_') ? 'cloned' : take.voice.toLowerCase()}-${take.id.slice(0, 6)}.wav`,
+                          `swara-${/^(voice|free)_/.test(take.voice) ? 'cloned' : take.voice.toLowerCase()}-${take.id.slice(0, 6)}.wav`,
                           take.mimeType
                         )
                       }

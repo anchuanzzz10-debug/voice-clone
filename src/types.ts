@@ -75,7 +75,7 @@ export interface TakeRecord {
   /** Stock voice name or the id of a cloned voice. */
   voice: string;
   voiceLabel?: string;
-  model: TtsModel;
+  model: TtsModel | 'indicf5';
   paceLabel: PaceOption;
   energyLabel: EnergyOption;
   styleDirection: string;
@@ -96,4 +96,10 @@ export interface VoiceOptionInfo {
 export interface ClonedVoice {
   id: string;
   name: string;
+}
+
+/** A free (IndicF5) clone. Kept only in this browser. */
+export interface FreeVoice extends ClonedVoice {
+  refAudio: Blob;
+  refText: string;
 }

@@ -88,19 +88,21 @@ export function formatRelativeDate(timestamp: number): string {
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-/** Decodes any audio or video file the browser can play into 24 kHz mono 16-bit WAV. */
-export async function toWav24k(file: Blob, maxSeconds: number): Promise<{ wav: Blob; seconds: number }> {
-  const rate = 24000;
-  const ctx = new OfflineAudioContext(1, 1, rate);
+const WAV_RATE = 24000;
+
+async function decodeMono24k(file: Blob, maxSeconds: number): Promise<Float32Array> {
+  const ctx = new OfflineAudioContext(1, 1, WAV_RATE);
   const decoded = await ctx.decodeAudioData(await file.arrayBuffer());
   const seconds = Math.min(decoded.duration, maxSeconds);
-  const offline = new OfflineAudioContext(1, Math.max(1, Math.floor(seconds * rate)), rate);
+  const offline = new OfflineAudioContext(1, Math.max(1, Math.floor(seconds * WAV_RATE)), WAV_RATE);
   const source = offline.createBufferSource();
   source.buffer = decoded;
   source.connect(offline.destination);
   source.start();
-  const samples = (await offline.startRendering()).getChannelData(0);
+  return (await offline.startRendering()).getChannelData(0);
+}
 
+function encodeWav(samples: Float32Array): Blob {
   const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
   const ascii = (at: number, text: string) => [...text].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
   ascii(0, 'RIFF');
@@ -109,12 +111,31 @@ export async function toWav24k(file: Blob, maxSeconds: number): Promise<{ wav: B
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
   view.setUint16(22, 1, true);
-  view.setUint32(24, rate, true);
-  view.setUint32(28, rate * 2, true);
+  view.setUint32(24, WAV_RATE, true);
+  view.setUint32(28, WAV_RATE * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   ascii(36, 'data');
   view.setUint32(40, samples.length * 2, true);
   samples.forEach((v, i) => view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, v)) * 32767, true));
-  return { wav: new Blob([view], { type: 'audio/wav' }), seconds };
+  return new Blob([view], { type: 'audio/wav' });
+}
+
+/** Decodes any audio or video file the browser can play into 24 kHz mono 16-bit WAV. */
+export async function toWav24k(file: Blob, maxSeconds: number): Promise<{ wav: Blob; seconds: number }> {
+  const samples = await decodeMono24k(file, maxSeconds);
+  return { wav: encodeWav(samples), seconds: samples.length / WAV_RATE };
+}
+
+/** Joins clips into one WAV with a short pause between them. */
+export async function joinWavs(clips: Blob[]): Promise<{ wav: Blob; seconds: number }> {
+  const parts = await Promise.all(clips.map((clip) => decodeMono24k(clip, 600)));
+  const gap = Math.floor(WAV_RATE * 0.25);
+  const joined = new Float32Array(parts.reduce((sum, p) => sum + p.length, 0) + gap * (parts.length - 1));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length + gap;
+  }
+  return { wav: encodeWav(joined), seconds: joined.length / WAV_RATE };
 }

@@ -26,7 +26,9 @@ Import this repository, then add these environment variables and redeploy:
 
 ## Clone a voice
 
-In the Studio, choose **Clone a voice** and add two recordings of the same adult: a 10 to 30 second sample, and that person reading Google's consent sentence. Google checks that they match. Only clone your own voice or that of someone who has agreed.
+**Free (IndicF5):** needs a free Hugging Face token in `HF_TOKEN`. Add a 5 to 12 second Malayalam sample and its exact words. The voice is saved in your browser, and the sample is sent to AI4Bharat's public demo for each take. It has a daily quota and can be offline.
+
+**Google (paid):** needs a paid Gemini project. Choose **Clone a voice** and add two recordings of the same adult: a 10 to 30 second sample, and that person reading Google's consent sentence. Google checks that they match. Only clone your own voice or that of someone who has agreed.
 
 ## Layout
 

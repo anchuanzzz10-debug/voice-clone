@@ -7,7 +7,7 @@ import { ClonedVoice } from '../types';
 const CONSENT_TEXT =
   'I am the owner of this voice and I consent to Google using this voice to create a synthetic voice model.';
 
-interface Clip {
+export interface Clip {
   wav: Blob;
   url: string;
   seconds: number;
@@ -22,7 +22,7 @@ interface ClipInputProps {
   onClip: (clip: Clip | null) => void;
 }
 
-function ClipInput({ label, help, minSeconds, maxSeconds, clip, onClip }: ClipInputProps) {
+export function ClipInput({ label, help, minSeconds, maxSeconds, clip, onClip }: ClipInputProps) {
   const [recording, setRecording] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState('');

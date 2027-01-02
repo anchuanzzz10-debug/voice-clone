@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, PenLine, RotateCcw, Trash2, X } from 'lucide-react';
 import { CloneVoicePanel } from './components/CloneVoicePanel';
+import { FreeClonePanel } from './components/FreeClonePanel';
 import { ReferencePanel } from './components/ReferencePanel';
 import { TakesView } from './components/TakesView';
 import { TopBar } from './components/TopBar';
@@ -16,10 +17,12 @@ import {
 } from './data/referenceVoice';
 import { base64ToBlob, estimateReadSeconds } from './lib/audioUtils';
 import { blobToBase64, postJson } from './lib/api';
+import { deleteFreeVoice, loadFreeVoices, speakWithFreeVoice } from './lib/freeVoices';
 import { deleteTake, loadAllTakes, saveTake } from './lib/takesStore';
 import {
   AppSection,
   ClonedVoice,
+  FreeVoice,
   EnergyOption,
   PaceOption,
   TakeRecord,
@@ -63,7 +66,32 @@ export default function App() {
   const [cloneListError, setCloneListError] = useState('');
   const clonedVoice = clonedVoices.find((v) => v.id === voice);
   const isCloned = voice.startsWith('voice_');
-  const voiceLabel = clonedVoice?.name || (isCloned ? 'Cloned voice' : voice);
+
+  // Free (IndicF5) clones, stored in this browser
+  const [cloneMethod, setCloneMethod] = useState<'free' | 'google'>('free');
+  const [freeVoices, setFreeVoices] = useState<FreeVoice[]>([]);
+  const [cloneProgress, setCloneProgress] = useState('');
+  const freeVoice = freeVoices.find((v) => v.id === voice);
+  const isFreeVoice = voice.startsWith('free_');
+
+  useEffect(() => {
+    loadFreeVoices()
+      .then(setFreeVoices)
+      .catch(() => setCloneListError('Could not load your free voices from this browser.'));
+  }, []);
+
+  const handleDeleteFreeVoice = async (target: FreeVoice) => {
+    if (!window.confirm(`Delete the cloned voice "${target.name}"? This cannot be undone.`)) return;
+    try {
+      await deleteFreeVoice(target.id);
+      setFreeVoices((prev) => prev.filter((v) => v.id !== target.id));
+      if (voice === target.id) setVoice(profile.recommendedVoice);
+    } catch {
+      setCloneListError('Could not delete that voice. Try again.');
+    }
+  };
+
+  const voiceLabel = freeVoice?.name || clonedVoice?.name || (isCloned || isFreeVoice ? 'Cloned voice' : voice);
 
   useEffect(() => {
     fetch('/api/voices')
@@ -250,6 +278,31 @@ export default function App() {
     stopListAudio();
 
     try {
+      if (isFreeVoice) {
+        if (!freeVoice) throw new Error('That cloned voice is not saved in this browser. Choose another voice.');
+        const { wav, seconds } = await speakWithFreeVoice(freeVoice, trimmed, (part, total) =>
+          setCloneProgress(`Cloning part ${part} of ${total}. This can take a minute or more.`)
+        );
+        const freeTake: TakeRecord = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          createdAt: Date.now(),
+          script: trimmed,
+          voice,
+          voiceLabel,
+          model: 'indicf5',
+          paceLabel,
+          energyLabel,
+          styleDirection,
+          durationSec: seconds,
+          mimeType: 'audio/wav',
+          audioBase64: await blobToBase64(wav),
+          hasBlob: true,
+        };
+        setActiveTake(freeTake);
+        setTakes((prev) => [freeTake, ...prev]);
+        void saveTake(freeTake);
+        return;
+      }
       const response = await postJson('/api/synthesize', {
           text: trimmed,
           voice,
@@ -285,6 +338,7 @@ export default function App() {
     } catch (err) {
       setGenerateError(err instanceof Error ? err.message : 'Voice conversion failed.');
     } finally {
+      setCloneProgress('');
       setIsGenerating(false);
     }
   };
@@ -319,7 +373,7 @@ export default function App() {
     setActiveTake(take);
     setScript(take.script);
     setVoice(take.voice);
-    setModel(take.model);
+    if (take.model !== 'indicf5') setModel(take.model);
     setPaceLabel(take.paceLabel);
     setEnergyLabel(take.energyLabel);
     setStyleDirection(take.styleDirection);
@@ -523,7 +577,7 @@ export default function App() {
                 {/* Inline Convert CTA right below the Malayalam text box */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                   <p className="text-xs text-[#9AA3B5]">
-                    Output: 24 kHz studio WAV · {voiceLabel} · {paceLabel}
+                    {cloneProgress || `Output: 24 kHz studio WAV · ${voiceLabel}${isFreeVoice ? ' · Free clone' : ` · ${paceLabel}`}`}
                   </p>
                   <button
                     type="button"
@@ -635,6 +689,36 @@ export default function App() {
                     )}
                   </div>
                   {cloneListError && <p className="text-xs text-red-400">{cloneListError}</p>}
+                  {freeVoices.map((v) => (
+                    <div
+                      key={v.id}
+                      className={`flex items-center rounded-lg border ${
+                        voice === v.id ? 'border-[#A3F026] bg-[#A3F026]/[0.08]' : 'border-white/[0.08] bg-[#12161F]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={voice === v.id}
+                        onClick={() => setVoice(v.id)}
+                        className="min-w-0 flex-1 truncate px-3 py-2.5 text-left text-xs font-semibold text-[#F2F4F8] cursor-pointer"
+                      >
+                        {v.name} <span className="font-normal text-[#9AA3B5]">· Free</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteFreeVoice(v)}
+                        aria-label={`Delete ${v.name}`}
+                        className="p-2.5 text-[#687387] hover:text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  {isFreeVoice && (
+                    <p className="text-xs leading-relaxed text-[#9AA3B5]">
+                      Pace, energy and voice direction don't apply to free clones. Up to 1,000 characters per take.
+                    </p>
+                  )}
                   {clonedVoices.map((v) => (
                     <div
                       key={v.id}
@@ -661,6 +745,33 @@ export default function App() {
                     </div>
                   ))}
                   {showClone && (
+                    <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#12161F] p-1 border border-white/[0.08]" role="group" aria-label="Cloning method">
+                      {(['free', 'google'] as const).map((method) => (
+                        <button
+                          key={method}
+                          type="button"
+                          aria-pressed={cloneMethod === method}
+                          onClick={() => setCloneMethod(method)}
+                          className={`rounded-md py-2 text-xs font-medium cursor-pointer transition-colors ${
+                            cloneMethod === method ? 'bg-[#1F2636] text-[#F2F4F8]' : 'text-[#9AA3B5] hover:text-[#F2F4F8]'
+                          }`}
+                        >
+                          {method === 'free' ? 'Free (IndicF5)' : 'Google (paid)'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {showClone && cloneMethod === 'free' && (
+                    <FreeClonePanel
+                      onClose={() => setShowClone(false)}
+                      onCreated={(created) => {
+                        setFreeVoices((prev) => [created, ...prev]);
+                        setVoice(created.id);
+                        setShowClone(false);
+                      }}
+                    />
+                  )}
+                  {showClone && cloneMethod === 'google' && (
                     <CloneVoicePanel
                       onClose={() => setShowClone(false)}
                       onCreated={(created) => {

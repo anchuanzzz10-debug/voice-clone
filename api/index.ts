@@ -142,7 +142,7 @@ const app = express();
 app.disable('x-powered-by');
 // Voice samples are parsed later, after the sign-in check. Everything else stays small.
 const parseSmallJson = express.json({ limit: '100kb' });
-app.use((req, res, next) => (req.path === '/api/voices' ? next() : parseSmallJson(req, res, next)));
+app.use((req, res, next) => (['/api/voices', '/api/clone-speech'].includes(req.path) ? next() : parseSmallJson(req, res, next)));
 
 // ---------------------------------------------------------------------------
 // Password gate. Every /api route below requireAuth needs a signed cookie.
@@ -315,7 +315,11 @@ app.post('/api/voices', express.json({ limit: '4.4mb' }), async (req, res) => {
   } catch (error) {
     console.error('Create voice error:', error);
     const formatted = formatGeminiError(error);
-    res.status(formatted.status).json({ error: formatted.message });
+    const message =
+      formatted.status === 403
+        ? 'Google refused this. Google cloning needs a paid Gemini project; use Free cloning instead.'
+        : formatted.message;
+    res.status(formatted.status).json({ error: message });
   }
 });
 
@@ -331,6 +335,103 @@ app.delete('/api/voices/:id', async (req, res) => {
     console.error('Delete voice error:', error);
     const formatted = formatGeminiError(error);
     res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Free cloning: AI4Bharat's public IndicF5 demo on Hugging Face.
+// It needs a free Hugging Face token (HF_TOKEN) and has a daily quota.
+// ---------------------------------------------------------------------------
+const INDICF5_URL = (process.env.INDICF5_URL || 'https://ai4bharat-indicf5.hf.space').replace(/\/$/, '');
+
+class DemoError extends Error {}
+
+async function runIndicF5(text: string, refAudio: Buffer, refText: string, token: string): Promise<Buffer> {
+  const headers = { 'X-HF-Authorization': `Bearer ${token}` };
+  const signal = AbortSignal.timeout(240_000);
+  const call = async (path: string, init: RequestInit = {}) => {
+    const response = await fetch(`${INDICF5_URL}${path}`, { ...init, signal, headers: { ...headers, ...init.headers } });
+    if (response.status === 401 || response.status === 403) throw new DemoError('Hugging Face refused the token. Check HF_TOKEN.');
+    if (!response.ok) throw new DemoError('The free cloning demo is offline or busy. Try again later.');
+    return response;
+  };
+
+  const config = (await (await call('/config')).json()) as { dependencies?: Array<{ id: number; api_name?: string }> };
+  const fnIndex = config.dependencies?.find((d) => d.api_name === 'synthesize_speech')?.id;
+  if (fnIndex === undefined) throw new DemoError('The free cloning demo has changed and no longer works with this app.');
+
+  const form = new FormData();
+  form.append('files', new Blob([new Uint8Array(refAudio)], { type: 'audio/wav' }), 'reference.wav');
+  const [path] = (await (await call('/gradio_api/upload', { method: 'POST', body: form })).json()) as string[];
+
+  const session = crypto.randomUUID();
+  await call('/gradio_api/queue/join', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      data: [text, { path, orig_name: 'reference.wav', meta: { _type: 'gradio.FileData' } }, refText],
+      fn_index: fnIndex,
+      session_hash: session,
+    }),
+  });
+
+  const stream = await call(`/gradio_api/queue/data?session_hash=${session}`);
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for await (const chunk of stream.body as unknown as AsyncIterable<Uint8Array>) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const event = JSON.parse(line.slice(5)) as {
+        msg?: string;
+        success?: boolean;
+        output?: { error?: string | null; data?: Array<{ path?: string } | null> };
+      };
+      if (event.msg !== 'process_completed') continue;
+      const file = event.output?.data?.[0]?.path;
+      if (!event.success || !file) {
+        const reason = event.output?.error || '';
+        throw new DemoError(
+          /quota|limit/i.test(reason)
+            ? "Today's free Hugging Face quota is used up. Try again tomorrow."
+            : 'The free cloning demo could not make this audio. Try a shorter script or a clearer voice clip.'
+        );
+      }
+      // Always read from the demo itself, never from a URL in the reply.
+      const audio = await call(`/gradio_api/file=${file.split('/').map(encodeURIComponent).join('/')}`);
+      return Buffer.from(await audio.arrayBuffer());
+    }
+  }
+  throw new DemoError('The free cloning demo stopped before finishing. Try again.');
+}
+
+app.post('/api/clone-speech', express.json({ limit: '1.5mb' }), async (req, res) => {
+  const token = process.env.HF_TOKEN || '';
+  if (!token) {
+    res.status(503).json({ error: 'Free cloning needs HF_TOKEN. Add it in Vercel, then redeploy.' });
+    return;
+  }
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  const refText = typeof req.body?.refText === 'string' ? req.body.refText.trim() : '';
+  const refAudio = req.body?.refAudio;
+  if (!text || text.length > 400 || !refText || refText.length > 600 || !isWavBase64(refAudio)) {
+    res.status(400).json({ error: 'The script, voice clip or clip text is missing or too long.' });
+    return;
+  }
+  try {
+    const audio = await runIndicF5(text, Buffer.from(refAudio, 'base64'), refText, token);
+    res.setHeader('Content-Type', 'audio/wav');
+    for (let offset = 0; offset < audio.length; offset += 256 * 1024) {
+      res.write(audio.subarray(offset, offset + 256 * 1024));
+    }
+    res.end();
+  } catch (error) {
+    console.error('IndicF5 error:', error instanceof Error ? error.message : 'unknown');
+    res.status(502).json({
+      error: error instanceof DemoError ? error.message : 'Could not reach the free cloning demo. Try again later.',
+    });
   }
 });
 

@@ -143,7 +143,7 @@ export function WaveformPlayer({
 
   const handleDownload = () => {
     if (!take?.audioBase64) return;
-    const safeVoice = (take.voice.startsWith('voice_') ? 'cloned' : take.voice.toLowerCase());
+    const safeVoice = (/^(voice|free)_/.test(take.voice) ? 'cloned' : take.voice.toLowerCase());
     downloadAudioBase64(take.audioBase64, `swara-${safeVoice}-${take.id.slice(0, 6)}.wav`, take.mimeType);
   };
 
