@@ -30,6 +30,12 @@ Import this repository, then add these environment variables and redeploy:
 
 **Google (paid):** needs a paid Gemini project. Choose **Clone a voice** and add two recordings of the same adult: a 10 to 30 second sample, and that person reading Google's consent sentence. Google checks that they match. Only clone your own voice or that of someone who has agreed.
 
+## Connect to Claude
+
+Set `MCP_KEY` (at least 24 characters, different from `APP_PASSWORD`) and redeploy. In Claude, add a custom connector with the URL `https://<your-app>/api/mcp`, sign-in method **API key**, sent as **Authorization: Bearer**.
+
+Claude can list the ready-made voices and create links that open the app with a script and voice filled in. It cannot make audio or read your takes.
+
 ## Layout
 
 - `api/index.ts`: the API, with the password check. Vercel runs this file.

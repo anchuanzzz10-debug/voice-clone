@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { handleMcp } from './_mcp.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -231,6 +232,11 @@ app.post('/api/login', (req, res) => {
 app.post('/api/logout', (_req, res) => {
   setSessionCookie(res, '', 0);
   res.json({ ok: true });
+});
+
+// Has its own key (MCP_KEY), so it sits before the sign-in check.
+app.all('/api/mcp', (req, res, next) => {
+  handleMcp(req, res).catch(next);
 });
 
 app.use('/api', (req, res, next) => {

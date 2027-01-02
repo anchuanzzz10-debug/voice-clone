@@ -18,6 +18,7 @@ import {
 import { base64ToBlob, estimateReadSeconds } from './lib/audioUtils';
 import { blobToBase64, postJson } from './lib/api';
 import { deleteFreeVoice, loadFreeVoices, speakWithFreeVoice } from './lib/freeVoices';
+import { decodeDraft } from './lib/draftLink';
 import { deleteTake, loadAllTakes, saveTake } from './lib/takesStore';
 import {
   AppSection,
@@ -114,6 +115,46 @@ export default function App() {
     setClonedVoices((prev) => prev.filter((v) => v.id !== target.id));
     if (voice === target.id) setVoice(profile.recommendedVoice);
   };
+
+  // A script sent over in a link, for example from Claude
+  const [linkNote, setLinkNote] = useState('');
+  const [linkedVoice, setLinkedVoice] = useState('');
+
+  useEffect(() => {
+    const openLink = () => {
+      const hash = window.location.hash;
+      decodeDraft(hash)
+        .then((draft) => {
+          if (!draft) return;
+          window.history.replaceState(null, '', window.location.pathname);
+          setScript(draft.script);
+          setActivePresetId('custom');
+          setActiveSection('studio');
+          const pace = PACE_OPTIONS.find((p) => p === draft.pace);
+          const energy = ENERGY_OPTIONS.find((o) => o === draft.energy);
+          if (pace) setPaceLabel(pace);
+          if (energy) setEnergyLabel(energy);
+          setLinkedVoice(draft.voice ?? '');
+          setLinkNote('Script loaded from your link. Check it, then convert.');
+        })
+        .catch(() => setLinkNote('That link is incomplete or damaged. Ask for a new one.'));
+    };
+    openLink();
+    window.addEventListener('hashchange', openLink);
+    return () => window.removeEventListener('hashchange', openLink);
+  }, []);
+
+  // Cloned voices load a moment later, so keep looking until the named one appears.
+  useEffect(() => {
+    if (!linkedVoice) return;
+    const name = linkedVoice.toLowerCase();
+    const match = [...VOICE_OPTIONS.map((v) => ({ id: v.id as string, name: v.label as string })), ...freeVoices, ...clonedVoices].find(
+      (v) => v.name.toLowerCase() === name
+    );
+    if (!match) return;
+    setVoice(match.id);
+    setLinkedVoice('');
+  }, [linkedVoice, freeVoices, clonedVoices]);
 
   // Manglish script adapter drawer state
   const [showAdapter, setShowAdapter] = useState(false);
@@ -438,6 +479,26 @@ export default function App() {
                   Type or paste Malayalam text below and convert it directly into natural speech matched to the reference creator voice.
                 </p>
               </div>
+
+              {linkNote && (
+                <div role="status" className="flex items-start justify-between gap-3 rounded-lg border border-[#A3F026]/50 bg-[#A3F026]/[0.08] px-4 py-3 text-sm text-[#F2F4F8]">
+                  <span>
+                    {linkNote}
+                    {linkedVoice && ` The voice "${linkedVoice}" isn't saved on this device, so choose one below.`}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss"
+                    onClick={() => {
+                      setLinkNote('');
+                      setLinkedVoice('');
+                    }}
+                    className="text-[#9AA3B5] hover:text-[#F2F4F8] cursor-pointer"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
 
               {/* Script Editor section (primary input first) */}
               <div className="space-y-3">
