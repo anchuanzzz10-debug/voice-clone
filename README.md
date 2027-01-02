@@ -34,7 +34,7 @@ Import this repository, then add these environment variables and redeploy:
 
 Set `MCP_KEY` (at least 24 characters, different from `APP_PASSWORD`) and redeploy. In Claude, add a custom connector with the URL `https://<your-app>/api/mcp`, sign-in method **API key**, sent as **Authorization: Bearer**.
 
-Claude can list the ready-made voices and create links that open the app with a script and voice filled in. It cannot make audio or read your takes.
+Claude can list the ready-made voices, create links that open the app with a script and voice filled in, and make a voice file itself with `generate_voice`. That tool returns a signed download link that works for 60 minutes; opening it makes the audio with the server's Gemini key and counts toward `DAILY_LIMIT`. Nothing is stored. Claude cannot read your takes or create cloned voices.
 
 ## Layout
 

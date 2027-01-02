@@ -1,5 +1,6 @@
-// Lets Claude (or another MCP client) prepare a script and hand back a link to this app.
-// It cannot create audio, read takes or use the Gemini and Hugging Face keys.
+// Lets Claude (or another MCP client) prepare a script and hand back a link to this app,
+// or make a voice file and get a short-lived download link for it (generate_voice).
+// It cannot read takes, create cloned voices or see the Gemini and Hugging Face keys.
 import crypto from 'node:crypto';
 import type express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -7,6 +8,10 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { encodeDraft, MAX_LINK_SCRIPT } from '../src/lib/draftLink.js';
 import { VOICE_OPTIONS } from '../src/data/referenceVoice.js';
+import { AUDIO_LINK_MINUTES, createAudioToken } from './_audioToken.js';
+
+const CLONED_VOICE_ID = /^voice_[A-Za-z0-9_-]{1,200}$/;
+const MAX_STYLE = 300;
 
 const MIN_KEY_LENGTH = 24;
 
@@ -19,7 +24,7 @@ function appUrl(req: express.Request): string {
   return host ? `https://${host}/` : `${req.protocol}://${req.get('host')}/`;
 }
 
-function buildServer(baseUrl: string): McpServer {
+function buildServer(baseUrl: string, mcpKey: string): McpServer {
   const server = new McpServer({ name: 'swara-studio', version: '1.0.0' });
 
   server.registerTool(
@@ -73,6 +78,58 @@ function buildServer(baseUrl: string): McpServer {
       return { content: [{ type: 'text', text: `${link}${note}` }] };
     }
   );
+
+  server.registerTool(
+    'generate_voice',
+    {
+      title: 'Make a voice file',
+      description:
+        'Make a WAV voice file on the Swara Studio server with the free Gemini voices, and get back a private download link. ' +
+        `The link works for ${AUDIO_LINK_MINUTES} minutes. Opening it makes the audio (this can take up to a minute for a long script) ` +
+        'and returns audio/wav; an error comes back as JSON with an "error" field. Download it once, for example with ' +
+        "curl -fL -o line.wav '<link>', because every download makes the audio again and counts toward the daily limit. " +
+        `Scripts can be Malayalam, English or a mix, up to ${MAX_LINK_SCRIPT} characters; make one file per part for longer ones. ` +
+        'Optional cues inside the script: <breath>, <laugh>, <short pause>. ' +
+        'Use style to direct the acting, for example "an old father, tired and gentle, speaking slowly".',
+      inputSchema: {
+        script: z.string().trim().min(1).max(MAX_LINK_SCRIPT).describe('The exact words to speak'),
+        voice: z
+          .string()
+          .trim()
+          .min(1)
+          .max(210)
+          .describe('A voice from list_voices, or the id (voice_...) of a cloned voice'),
+        pace: z.enum(['Measured', 'Conversational', 'Upbeat']).optional(),
+        energy: z.enum(['Calm', 'Engaged', 'High']).optional(),
+        style: z
+          .string()
+          .trim()
+          .max(MAX_STYLE)
+          .optional()
+          .describe('How to act the lines: character, age, feeling, speed. Replaces the default creator style.'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ script, voice, pace, energy, style }) => {
+      const stock = VOICE_OPTIONS.find((v) => v.id.toLowerCase() === voice.toLowerCase());
+      if (!stock && !CLONED_VOICE_ID.test(voice)) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `"${voice}" is not a Swara Studio voice. Use a name from list_voices or a cloned voice id (voice_...).` }],
+        };
+      }
+      const token = createAudioToken({ script, voice: stock?.id ?? voice, pace, energy, style: style || undefined }, mcpKey);
+      const link = `${baseUrl}api/mcp-audio?t=${token}`;
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `${link}\n\nVoice: ${stock?.id ?? voice}. Download it within ${AUDIO_LINK_MINUTES} minutes. Keep this link private.`,
+          },
+        ],
+      };
+    }
+  );
   return server;
 }
 
@@ -93,7 +150,7 @@ export async function handleMcp(req: express.Request, res: express.Response): Pr
     res.status(405).json({ error: 'Use POST.' });
     return;
   }
-  const server = buildServer(appUrl(req));
+  const server = buildServer(appUrl(req), key);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => {
     void transport.close();

@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import { handleMcp } from './_mcp.js';
+import { readAudioToken } from './_audioToken.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -239,6 +240,44 @@ app.all('/api/mcp', (req, res, next) => {
   handleMcp(req, res).catch(next);
 });
 
+// Download links made by the connector's generate_voice tool. The signed link is the
+// permission (see _audioToken.ts), so this sits before the sign-in check too.
+app.get('/api/mcp-audio', async (req, res) => {
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  const key = process.env.MCP_KEY || '';
+  const request = key.length >= 24 && typeof req.query.t === 'string' ? readAudioToken(req.query.t, key) : null;
+  if (!request) {
+    res.status(403).json({ error: 'This link is wrong or has run out. Make a new one with generate_voice.' });
+    return;
+  }
+  if (!hasGeminiKey()) {
+    res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    return;
+  }
+  if (overLimit('mcp-audio', 30, 10 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many voice files at once. Wait a few minutes and try again.' });
+    return;
+  }
+  const max = Number(process.env.DAILY_LIMIT) || 100;
+  if (overLimit('daily', max, 24 * 60 * 60 * 1000)) {
+    res.status(429).json({ error: `Daily limit of ${max} requests reached.` });
+    return;
+  }
+  try {
+    const take = await makeSpeech({
+      text: request.script,
+      voice: request.voice,
+      styleDirection: request.style,
+      paceLabel: request.pace,
+      energyLabel: request.energy,
+    });
+    res.setHeader('Content-Disposition', `attachment; filename="swara-${take.voice}-${Date.now()}.wav"`);
+    sendSpeech(res, take);
+  } catch (error) {
+    sendSpeechError(res, error, 'MCP audio');
+  }
+});
+
 app.use('/api', (req, res, next) => {
   if (!isSignedIn(req)) {
     res.status(401).json({ error: 'Please sign in again.' });
@@ -441,106 +480,148 @@ app.post('/api/clone-speech', express.json({ limit: '1.5mb' }), async (req, res)
   }
 });
 
+interface SpeechOptions {
+  text: string;
+  voice: string;
+  model?: string;
+  styleDirection?: string;
+  paceLabel?: string;
+  energyLabel?: string;
+  language?: string;
+}
+
+interface SpeechResult {
+  wav: Buffer;
+  mimeType: string;
+  voice: string;
+  model: string;
+  durationSec: number | null;
+}
+
+class SpeechError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// Shared by the app (/api/synthesize) and the connector's download links (/api/mcp-audio).
+async function makeSpeech(options: SpeechOptions): Promise<SpeechResult> {
+  const rawText = options.text.trim();
+  const requestedVoice = options.voice || 'Puck';
+  const requestedModel = options.model || 'gemini-3.8-flash-tts';
+  const styleDirection = (options.styleDirection || '').trim();
+  const paceLabel = options.paceLabel || 'Conversational';
+  const energyLabel = options.energyLabel || 'Engaged';
+  const language = (options.language || 'ml-IN').trim();
+
+  if (!rawText) throw new SpeechError(400, 'Enter a script before generating audio.');
+  if (rawText.length > 4000) throw new SpeechError(400, 'Script must be 4,000 characters or fewer per take.');
+
+  const isCloned = CLONED_VOICE_ID.test(requestedVoice);
+  const voice = isCloned || ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Puck';
+  // Cloned voices are created for the main model, so always use it for them.
+  const model = !isCloned && ALLOWED_MODELS.has(requestedModel) ? requestedModel : 'gemini-3.8-flash-tts';
+
+  const paceNote =
+    paceLabel === 'Measured'
+      ? 'measured, deliberate pacing with clear micro-pauses'
+      : paceLabel === 'Upbeat'
+        ? 'upbeat, brisk social-reel pacing with tight transitions'
+        : 'natural conversational creator pacing';
+
+  const energyNote =
+    energyLabel === 'Calm'
+      ? 'calm, grounded vocal energy'
+      : energyLabel === 'High'
+        ? 'high-energy, enthusiastic emphasis on key takeaways'
+        : 'engaged, warm, confident vocal energy';
+
+  const combinedStyle = [
+    styleDirection ||
+      (isCloned && "Natural delivery in the speaker's own manner.") ||
+      (FEMALE_VOICES.has(voice) &&
+        'Natural Kerala Malayalam seamlessly mixed with crisp Indian-English terms. Warm, articulate, engaging short-form explainer delivery.') ||
+      'Young South Indian male creator speaking natural Kerala Malayalam seamlessly mixed with crisp Indian-English marketing and everyday terms. Warm, articulate medium-low baritone, engaging short-form explainer delivery.',
+    `Delivery pacing: ${paceNote}.`,
+    `Energy: ${energyNote}.`,
+    'Pronounce Malayalam script natively and switch cleanly to crisp English terms where written in Latin script.',
+  ].join(' ');
+
+  const interaction = await audioAi.interactions.create({
+    model,
+    input: [
+      {
+        type: 'text',
+        text: rawText,
+        annotations: [
+          {
+            type: 'speech_metadata',
+            style: combinedStyle,
+          },
+        ],
+      },
+    ],
+    response_format: { type: 'audio' },
+    generation_config: {
+      speech_config: [
+        isCloned ? { voice } : { language: language || 'ml-IN', voice },
+      ],
+    },
+    store: false,
+  } as never);
+
+  const audio = extractAudioFromInteraction(interaction);
+  if (!audio?.data) {
+    throw new SpeechError(502, 'No audio was returned by the speech model. Try shortening the script or adjusting the voice.');
+  }
+  const wav = Buffer.from(audio.data, 'base64');
+  return { wav, mimeType: audio.mimeType || 'audio/wav', voice, model, durationSec: getWavDurationSeconds(wav) };
+}
+
+function sendSpeech(res: express.Response, take: SpeechResult): void {
+  // Streamed as binary: a long take is bigger than Vercel's 4.5 MB buffered limit.
+  res.setHeader('Content-Type', take.mimeType);
+  res.setHeader('X-Take-Voice', take.voice);
+  res.setHeader('X-Take-Model', take.model);
+  res.setHeader('X-Take-Duration', String(take.durationSec ?? ''));
+  for (let offset = 0; offset < take.wav.length; offset += 256 * 1024) {
+    res.write(take.wav.subarray(offset, offset + 256 * 1024));
+  }
+  res.end();
+}
+
+function sendSpeechError(res: express.Response, error: unknown, label: string): void {
+  if (error instanceof SpeechError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  console.error(`${label} error:`, error);
+  const formatted = formatGeminiError(error);
+  res.status(formatted.status).json({ error: formatted.message });
+}
+
 app.post('/api/synthesize', async (req, res) => {
   try {
     if (!hasGeminiKey()) {
       res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
       return;
     }
-
     const body = req.body ?? {};
-    const rawText = typeof body.text === 'string' ? body.text.trim() : '';
-    const requestedVoice = typeof body.voice === 'string' ? body.voice : 'Puck';
-    const requestedModel = typeof body.model === 'string' ? body.model : 'gemini-3.8-flash-tts';
-    const styleDirection = typeof body.styleDirection === 'string' ? body.styleDirection.trim() : '';
-    const paceLabel = typeof body.paceLabel === 'string' ? body.paceLabel : 'Conversational';
-    const energyLabel = typeof body.energyLabel === 'string' ? body.energyLabel : 'Engaged';
-    const language = typeof body.language === 'string' ? body.language.trim() : 'ml-IN';
-
-    if (!rawText) {
-      res.status(400).json({ error: 'Enter a script before generating audio.' });
-      return;
-    }
-    if (rawText.length > 4000) {
-      res.status(400).json({ error: 'Script must be 4,000 characters or fewer per take.' });
-      return;
-    }
-
-    const isCloned = CLONED_VOICE_ID.test(requestedVoice);
-    const voice = isCloned || ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Puck';
-    // Cloned voices are created for the main model, so always use it for them.
-    const model = !isCloned && ALLOWED_MODELS.has(requestedModel) ? requestedModel : 'gemini-3.8-flash-tts';
-
-    const paceNote =
-      paceLabel === 'Measured'
-        ? 'measured, deliberate pacing with clear micro-pauses'
-        : paceLabel === 'Upbeat'
-          ? 'upbeat, brisk social-reel pacing with tight transitions'
-          : 'natural conversational creator pacing';
-
-    const energyNote =
-      energyLabel === 'Calm'
-        ? 'calm, grounded vocal energy'
-        : energyLabel === 'High'
-          ? 'high-energy, enthusiastic emphasis on key takeaways'
-          : 'engaged, warm, confident vocal energy';
-
-    const combinedStyle = [
-      styleDirection ||
-        (isCloned && "Natural delivery in the speaker's own manner.") ||
-        (FEMALE_VOICES.has(voice) &&
-          'Natural Kerala Malayalam seamlessly mixed with crisp Indian-English terms. Warm, articulate, engaging short-form explainer delivery.') ||
-        'Young South Indian male creator speaking natural Kerala Malayalam seamlessly mixed with crisp Indian-English marketing and everyday terms. Warm, articulate medium-low baritone, engaging short-form explainer delivery.',
-      `Delivery pacing: ${paceNote}.`,
-      `Energy: ${energyNote}.`,
-      'Pronounce Malayalam script natively and switch cleanly to crisp English terms where written in Latin script.',
-    ].join(' ');
-
-    const interaction = await audioAi.interactions.create({
-      model,
-      input: [
-        {
-          type: 'text',
-          text: rawText,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: combinedStyle,
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          isCloned ? { voice } : { language: language || 'ml-IN', voice },
-        ],
-      },
-      store: false,
-    } as never);
-
-    const audio = extractAudioFromInteraction(interaction);
-    if (!audio?.data) {
-      res.status(502).json({ error: 'No audio was returned by the speech model. Try shortening the script or adjusting the voice.' });
-      return;
-    }
-
-    const wavBuffer = Buffer.from(audio.data, 'base64');
-    const durationSec = getWavDurationSeconds(wavBuffer);
-
-    // Streamed as binary: a long take is bigger than Vercel's 4.5 MB buffered limit.
-    res.setHeader('Content-Type', audio.mimeType || 'audio/wav');
-    res.setHeader('X-Take-Voice', voice);
-    res.setHeader('X-Take-Model', model);
-    res.setHeader('X-Take-Duration', String(durationSec ?? ''));
-    for (let offset = 0; offset < wavBuffer.length; offset += 256 * 1024) {
-      res.write(wavBuffer.subarray(offset, offset + 256 * 1024));
-    }
-    res.end();
+    const text = (key: string) => (typeof body[key] === 'string' ? (body[key] as string) : undefined);
+    const take = await makeSpeech({
+      text: text('text') ?? '',
+      voice: text('voice') ?? 'Puck',
+      model: text('model'),
+      styleDirection: text('styleDirection'),
+      paceLabel: text('paceLabel'),
+      energyLabel: text('energyLabel'),
+      language: text('language'),
+    });
+    sendSpeech(res, take);
   } catch (error) {
-    console.error('Synthesize error:', error);
-    const formatted = formatGeminiError(error);
-    res.status(formatted.status).json({ error: formatted.message });
+    sendSpeechError(res, error, 'Synthesize');
   }
 });
 
